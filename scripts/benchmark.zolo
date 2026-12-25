@@ -57,7 +57,7 @@ fn run_once() -> Output {
 
 let single_samples: [float] = []
 let batch_samples: [float] = []
-let samples: [{str: float}] = []
+let samples: [#{str: float}] = []
 // Iteration 0 warms the executable and OS caches and is not recorded.
 for iteration in 0..(runs + 1) {
     let out = run_once()

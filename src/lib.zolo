@@ -1643,8 +1643,9 @@ pub derive Model owns marks emits siblings {
           quote expr { if key == nil { [] } else { grouped[key] ?? [] } }
         } else { quote expr { grouped[key] ?? [] } }
         let group_child = quote stmt {
-        if grouped[key] == nil { grouped[key] = [] }
-        grouped[key].push(child)
+        let siblings = grouped[key] ?? []
+        siblings.push(child)
+        grouped[key] = siblings
       }
         let append_child = if field.type.is_optional {
           quote stmt { if key != nil { ${group_child} } }
@@ -1653,12 +1654,12 @@ pub derive Model owns marks emits siblings {
         /// Load all children in bounded IN queries and group them in parent order.
         pub fn ${loader}(db: Database, parents: [${parent_type}]) -> Result<[Related<${parent_type}, ${info.ref}>], OrmError> {
           let keys: [${key_type}] = []
-          let seen: {${key_type}: bool} = #{}
+          let seen: #{${key_type}: bool} = #{}
           for parent in parents {
             let key = parent.${parent_key}
             ${collect_key}
           }
-          let grouped: {${key_type}: [${info.ref}]} = #{}
+          let grouped: #{${key_type}: [${info.ref}]} = #{}
           var start = 0
           while start < keys.len() {
             let end = if start + 900 < keys.len() { start + 900 } else { keys.len() }
