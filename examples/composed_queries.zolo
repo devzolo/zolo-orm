@@ -1,5 +1,6 @@
 //! Multi-source reads retain LEFT presence, source aliases, paging and ON bindings.
 use std::database::Database
+use orm::{OrmError, Sql}
 use composed_views::{Directory as Summary, Employed, seed_directory}
 
 fn exercise_composed_queries() {
@@ -45,4 +46,40 @@ fn exercise_composed_queries() {
 fn composed_queries_preserve_sources() { exercise_composed_queries() }
 
 exercise_composed_queries()
+
+fn expect_organization_decode<T>(result: Result<T, OrmError>) {
+  match result {
+    .Err(.FieldDecode(details)) => assert(details.model == "Organization" && details.field == "name"),
+    _ => panic("malformed optional source was accepted"),
+  }
+}
+
+fn exercise_composed_decode_errors() {
+  let db = Database.open("sqlite://:memory:").unwrap()
+  defer db.close()
+  // Deliberately emulate a legacy table that permits an invalid required value.
+  db.execute("CREATE TABLE view_organizations (organization_key INTEGER PRIMARY KEY, name TEXT)").unwrap()
+  db.execute("CREATE TABLE view_teams (team_key INTEGER PRIMARY KEY, organization_id INTEGER, name TEXT)").unwrap()
+  db.execute("CREATE TABLE view_people (person_key INTEGER PRIMARY KEY, team_code INTEGER, manager_id INTEGER, name TEXT)").unwrap()
+  db.execute("INSERT INTO view_organizations VALUES (1, NULL)").unwrap()
+  db.execute("INSERT INTO view_teams VALUES (10, 1, 'Compiler'), (20, NULL, 'Independent')").unwrap()
+  db.execute("INSERT INTO view_people VALUES (1, 10, NULL, 'Ana'), (2, 20, 1, 'Bruno')").unwrap()
+  let base = Summary::query().order_by_person_id()
+  expect_organization_decode(base.all(db))
+  expect_organization_decode(base.select(|person, team, organization, manager| organization?.name).all(db))
+  // Two optional sources are checked apart: the absent manager is not an error.
+  expect_organization_decode(base.select(|person, team, organization, manager|
+    (manager?.name, team?.name, organization?.name)
+  ).all(db))
+  let sound = base.select(|person, team, organization, manager| (manager?.name, team?.name)).all(db).unwrap()
+  assert(sound.len() == 2 && sound[0][0] == nil && sound[0][1] == "Compiler" && sound[1][0] == "Ana")
+  let totals = Summary::query().group_by(|person, team, organization, manager| organization?.name)
+    .select(|person, team, organization, manager| (organization?.name, Sql::count())).all(db).unwrap()
+  assert(totals.len() == 1 && totals[0][0] == nil && totals[0][1] == 2)
+}
+
+@test
+fn composed_projections_refuse_malformed_sources() { exercise_composed_decode_errors() }
+
+exercise_composed_decode_errors()
 print("orm composed queries: ok")

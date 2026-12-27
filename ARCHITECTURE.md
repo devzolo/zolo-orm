@@ -243,10 +243,16 @@ typed queries and the migration history are derived from a single source.
 
 Generated INNER/LEFT queries opt into the generic `sql_query(sources: [...])`
 protocol. Each source names a typed schema, SQL alias and exported reader
-methods. Nullable sources additionally name a required presence field. LEFT
-projection decoders select this field under an internal alias to distinguish
-an absent row from a malformed matched row. Readers accept the selected column
-alias while preserving the original model/field error context.
+methods. Nullable sources additionally name a required presence field. Readers
+accept the selected column alias while preserving the original model/field error
+context.
+
+The captured decoder reads any NULL of a nullable source as nil, because the
+compiler cannot tell whether the query is grouped. `Projection.refuse_missing`
+adds what the plan knows: when a projection selects a required column of a LEFT
+source, it also selects that source's key under an internal alias, and a NULL
+column beside a present key is a `FieldDecode` error. Grouped and aggregate
+plans are left alone, since the key would be an ungrouped SELECT column.
 
 Query-only schemas contribute no physical table or DDL to migration discovery.
 A source may instead name a model through `source`; its canonical published

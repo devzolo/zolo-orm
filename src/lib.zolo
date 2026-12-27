@@ -546,6 +546,38 @@ pub struct Related<P, C> {
 }
 
 impl Projection<T> {
+  /// Refuse a matched LEFT row whose required column is NULL.
+  /// The captured decoder reads any NULL of an optional source as nil, so that
+  /// row looks like one without a match. The source key tells them apart; it is
+  /// selected beside the required columns that `required` describes. Grouped and
+  /// aggregate queries have no single key per row, and keep nil.
+  fn refuse_missing(self, required: [Any]) -> Projection<T> {
+    if self.plan.aggregated() { return self }
+    let columns = self.plan.columns.map(|column| column)
+    let checks: [Any] = []
+    let keyed: [str] = []
+    for column in self.plan.columns {
+      for source in required {
+        if column.table != source.table || column.column != source.column { continue }
+        let presence = "__orm_presence_{source.table}"
+        if !keyed.contains(source.table) {
+          keyed.push(source.table)
+          columns.push(#{table: source.table, column: source.key, alias: presence})
+        }
+        checks.push(#{value: column.alias, presence, source})
+      }
+    }
+    if checks.len() == 0 { return self }
+    let decode = self.decode
+    return Projection.new(self.plan.cursor_columns(columns, self.plan.ordering), |row| {
+      for check in checks {
+        if row[check.value] == nil && row[check.presence] != nil {
+          return Result::Err(decoding_error(check.source.model, check.source.field, check.source.expected))
+        }
+      }
+      return decode(row)
+    })
+  }
   fn statement(self) -> Statement { return self.plan.select() }
   fn try_statement(self) -> Result<Statement, OrmError> { return self.plan.try_statement("select") }
   fn all(self, db: Database) -> Result<[T], OrmError> {
@@ -1129,6 +1161,22 @@ fn field_codec(field) {
   return nil
 }
 
+/// The columns a matched row of an optional source cannot leave NULL, in the
+/// form `Projection.refuse_missing` reads. The key is not one of them: its NULL
+/// is what marks an absent row.
+@comptime
+fn required_columns(info, alias: str) {
+  let source_key = model_primary_fields(info)[0]
+  return info.fields.filter(|field| !field.type.is_optional && field.name != source_key.name).map(|field| {
+    // The same words the scalar readers use.
+    let expected = if field_kind(field) == "bool" { "bool or 0/1" } else { field_kind(field) }
+    return quote expr {
+      #{table: ${alias}, column: ${reflected_column(field)}, key: ${reflected_column(source_key)},
+        model: ${info.name}, field: ${field.name}, expected: ${expected}}
+    }
+  })
+}
+
 /// Automatic codec calls need real consumer bindings, not the producer's locals.
 @comptime
 fn runtime_codec_ref(field, info) {
@@ -1252,8 +1300,15 @@ fn scalar_readers(owner: str, error_type: Syntax<.Ident>) {
   return members
 }
 
+/// A projection over sources that are all required needs no presence check.
 @comptime
-fn query_expression_methods(query: Syntax<.Ident>, row_types, error_type: Syntax<.Ident>, projection: Syntax<.Ident>) -> Syntax<.Member> {
+fn checked_projection(projection: Syntax<.Ident>, plan: Syntax<.Expr>, required) -> Syntax<.Expr> {
+  let selected = quote expr { ${projection}.new(${plan}, decode) }
+  return if required.len() == 0 { selected } else { quote expr { ${selected}.refuse_missing([${..required}]) } }
+}
+
+@comptime
+fn query_expression_methods(query: Syntax<.Ident>, row_types, error_type: Syntax<.Ident>, projection: Syntax<.Ident>, required = []) -> Syntax<.Member> {
   // `${hole}<R>` lexes as a markup tag; splice the type parameter instead.
   let result = syntax.ident("R")
   return quote member {
@@ -1274,7 +1329,7 @@ fn query_expression_methods(query: Syntax<.Ident>, row_types, error_type: Syntax
       return ${query}.new(self.plan.having(predicate, bindings))
     }
     pub fn project_expr<R>(self, columns: [Any], bindings: [Any], decode: fn(Any) -> Result<R, ${error_type}>) -> ${projection}<${result}> {
-      return ${projection}.new(self.plan.project_expr(columns, bindings), decode)
+      return ${checked_projection(projection, quote expr { self.plan.project_expr(columns, bindings) }, required)}
     }
   }
 }
@@ -1798,7 +1853,8 @@ pub derive Model owns marks emits siblings {
                 ))
               }
             })
-            let join_expressions = query_expression_methods(joined_type, [quote type { ${schema_type} }, row_type], syntax.ident("OrmError"), syntax.ident("Projection"))
+            let required = if optional { required_columns(parent, "orm_r") } else { [] }
+            let join_expressions = query_expression_methods(joined_type, [quote type { ${schema_type} }, row_type], syntax.ident("OrmError"), syntax.ident("Projection"), required)
             join_items.push(quote items {
               @sql_query(sources: [
                 #{schema: ${schema_name}, alias: "orm_l", reader_type: ${info.name}, numeric_reader: "__orm_nullable_read_"},
@@ -1842,7 +1898,7 @@ pub derive Model owns marks emits siblings {
                   return ${joined_type}.new(self.plan.filter(predicate, bindings))
                 }
                 pub fn project<R>(self, columns: [Any], decode: fn(Any) -> Result<R, OrmError>) -> Projection<R> {
-                  return Projection.new(self.plan.project(columns), decode)
+                  return ${checked_projection(syntax.ident("Projection"), quote expr { self.plan.project(columns) }, required)}
                 }
                 pub fn statement(self) -> Statement { return self.plan.select() }
                 pub fn try_statement(self) -> Result<Statement, OrmError> { return self.plan.try_statement("select") }
@@ -2633,6 +2689,7 @@ pub derive Query owns marks emits siblings {
     let ordering = []
     let order_names: [str] = []
     let proxies = []
+    let required = []
     var ordinal = 0
     for source in info.fields {
       if source.has_default { panic("orm: query sources cannot have construction defaults") }
@@ -2697,6 +2754,7 @@ pub derive Query owns marks emits siblings {
           nullable: ${source.type.is_optional}, presence: ${key.name}}
       })
       for field in keys { page_keys.push(quote expr { #{table: ${alias}, column: ${reflected_column(field)}} }) }
+      if source.type.is_optional { for column in required_columns(source_model, alias) { required.push(column) } }
       lambda_types.push(source.type.ref)
       on_types.push(if ordinal == info.fields.len() - 1 { logical_type.ref } else { source.type.ref })
       let decoded = syntax.ident("__orm_source_{ordinal}")
@@ -2773,7 +2831,7 @@ pub derive Query owns marks emits siblings {
       ordinal += 1
     }
     let scalar_methods = scalar_readers(info.name, error_type)
-    let expression_methods = query_expression_methods(query, lambda_types, error_type, projection_type)
+    let expression_methods = query_expression_methods(query, lambda_types, error_type, projection_type, required)
     // `${hole}<R>` lexes as a markup tag; splice the type parameter instead.
     let result_param = syntax.ident("R")
     let on_methods = if joins.len() == 0 { quote member {} } else {
@@ -2820,7 +2878,7 @@ pub derive Query owns marks emits siblings {
           return ${query}.new(self.plan.filter(predicate, bindings))
         }
         pub fn project<R>(self, columns: [Any], decode: fn(Any) -> Result<R, ${error_type}>) -> ${projection_type}<${result_param}> {
-          return ${projection_type}.new(self.plan.project(columns), decode)
+          return ${checked_projection(projection_type, quote expr { self.plan.project(columns) }, required)}
         }
         pub fn statement(self) -> ${statement_type} { return self.plan.select() }
         pub fn try_statement(self) -> Result<${statement_type}, ${error_type}> { return self.plan.try_statement("select") }

@@ -1,6 +1,6 @@
 //! Relation joins preserve mapped columns, nullable right rows and bound values.
 use std::database::Database
-use orm::{Model, OrmError}
+use orm::{Model, OrmError, Sql}
 use join_parents::Department
 use join_facade::Employee as Worker
 
@@ -117,13 +117,97 @@ fn exercise_join_decode_errors() {
   assert(joined.exists(db).unwrap())
   assert(joined.count(db).unwrap() == 1)
   expect_join_decode(joined.all(db))
-  expect_join_decode(joined.select(|worker, department| (worker.name, department?.name)).all(db))
+  let names = joined.select(|worker, department| (worker.name, department?.name))
+  expect_join_decode(names.all(db))
+  expect_join_decode(names.first(db))
+  expect_join_decode(names.first_row(db))
+  expect_join_decode(names.page(db, size: 1))
+  expect_join_decode(names.seek_page(db, size: 1))
+  assert(names.count(db).unwrap() == 1 && names.exists(db).unwrap(), "counting decodes no row")
+  expect_join_decode(joined.select(|worker, department| department?.name).all(db))
+  // A computed neighbour does not hide the malformed stored column.
+  expect_join_decode(joined.select(|worker, department| (worker.id + 1, department?.name)).all(db))
 }
 
 @test
 fn joined_decode_errors() { exercise_join_decode_errors() }
 
 exercise_join_decode_errors()
+
+fn exercise_projected_nulls() {
+  let db = Database.open("sqlite://:memory:").unwrap()
+  defer db.close()
+  db.execute("CREATE TABLE join_departments (department_key INTEGER PRIMARY KEY, display_name TEXT, note TEXT)").unwrap()
+  Worker::create_table(db).unwrap()
+  db.execute("INSERT INTO join_departments VALUES (1, NULL, NULL), (2, 'Sales', NULL)").unwrap()
+  Worker::create(db, name: "Legacy", department_id: 1).unwrap()
+  Worker::create(db, name: "Ada", department_id: 2).unwrap()
+  Worker::create(db, name: "No department", department_id: nil).unwrap()
+  let joined = Worker::query().left_join_department_id()
+  let by_worker = joined.order_by_left_id()
+  // Only the malformed required column is an error, and only where it is selected.
+  let notes: [str?] = by_worker.select(|worker, department| department?.note).all(db).unwrap()
+  assert(notes.len() == 3 && notes[0] == nil && notes[1] == nil && notes[2] == nil, "an optional field stays nil")
+  let keys: [int?] = by_worker.select(|worker, department| department?.id).all(db).unwrap()
+  assert(keys[0] == 1 && keys[1] == 2 && keys[2] == nil, "the key itself tells an absent row")
+  let sound = by_worker.filter(|worker, department| worker.name != "Legacy")
+    .select(|worker, department| (worker.name, department?.name))
+  let pairs = sound.all(db).unwrap()
+  assert(pairs.len() == 2 && pairs[0][1] == "Sales" && pairs[1][1] == nil, "an absent row is still nil")
+  let first = sound.seek_page(db, size: 1).unwrap()
+  let second = sound.seek_page(db, size: 1, after: first.next_cursor).unwrap()
+  assert(first.items[0][0] == "Ada" && second.items[0][0] == "No department" && !second.has_next)
+  // A group has no single key to read, so NULL names share one nil group.
+  let grouped = joined.group_by(|worker, department| department?.name)
+  let labels: [str?] = grouped.select(|worker, department| department?.name).all(db).unwrap()
+  assert(labels.len() == 2 && labels[0] == nil && labels[1] == "Sales", "grouped projections keep the nil group")
+  let totals = grouped.select(|worker, department| (department?.name, Sql::count())).all(db).unwrap()
+  assert(totals.len() == 2 && totals[0][0] == nil && totals[0][1] == 2 && totals[1][1] == 1)
+}
+
+@test
+fn projected_nulls_keep_their_meaning() { exercise_projected_nulls() }
+
+exercise_projected_nulls()
+
+@table("join_flags")
+struct Flag deriving Model {
+  @key
+  id: int,
+  active: bool,
+}
+
+@table("join_flag_users")
+struct FlagUser deriving Model {
+  @key
+  id: int,
+  @belongs_to(Flag)
+  flag_id: int?,
+}
+
+fn field_error<T>(result: Result<T, OrmError>) -> str {
+  return match result {
+    .Err(.FieldDecode(details)) => "{details.model}.{details.field}: {details.expected}",
+    _ => panic("expected a field decoding error"),
+  }
+}
+
+fn exercise_projected_error_details() {
+  let db = Database.open("sqlite://:memory:").unwrap()
+  defer db.close()
+  db.execute("CREATE TABLE join_flags (id INTEGER PRIMARY KEY, active BOOLEAN)").unwrap()
+  FlagUser::create_table(db).unwrap()
+  db.execute("INSERT INTO join_flags VALUES (1, NULL)").unwrap()
+  FlagUser { id: 1, flag_id: 1 }.insert(db).unwrap()
+  let joined = FlagUser::query().left_join_flag_id()
+  assert(field_error(joined.all(db)) == "Flag.active: bool or 0/1")
+  assert(field_error(joined.select(|user, flag| flag?.active).all(db)) == "Flag.active: bool or 0/1")
+}
+
+@test
+fn projected_errors_match_whole_rows() { exercise_projected_error_details() }
+
+exercise_projected_error_details()
 
 // These logical names used to collide when relation and field were simply joined.
 @table("join_reader_parent")

@@ -70,7 +70,8 @@ let rows = Directory::query()
 ```
 
 Use optional access for LEFT sources. A matched source with a nullable field is
-still a real model; malformed required fields return decoding errors.
+still a real model; malformed required fields return decoding errors, except
+after `group_by`, where a NULL stays in the nil group.
 Projections preserve the field's logical type, including domain codecs.
 Use `first_row` when a nullable projection must distinguish SQL NULL from
 no result row.

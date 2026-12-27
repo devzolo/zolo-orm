@@ -205,6 +205,14 @@ Without `select`, `all` returns `[Joined<Worker, Department>]` for INNER and
 nonoptional primary key. A matched row with a nullable field remains a real
 model, and malformed required fields still return a decoding error.
 
+`select` follows the same rule. `department?.name` is nil for a worker without a
+department, and a `FieldDecode` error when the department exists but its required
+`name` is NULL in the database. To check this, the statement also selects the
+right key whenever a required right column is selected as it is stored. A column
+inside a computed expression, such as `department?.name ?? "none"`, follows SQL:
+NULL takes the fallback. After `group_by`, rows no longer have one key each, so
+such a NULL stays in the nil group.
+
 Add conditions to the relationship's ON clause with `on`:
 
 ```rust
