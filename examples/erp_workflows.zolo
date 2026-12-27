@@ -14,6 +14,14 @@ struct Order deriving Model {
   revision: int = 0,
 }
 
+/// The message of a refused mutation, or "accepted".
+fn refusal(result: Result<int, OrmError>) -> str {
+  if let .Err(error) = result {
+    return if let .UnsafeMutation(message) = error { message } else { "another error: {error}" }
+  }
+  return "accepted"
+}
+
 fn exercise_workflows() {
   let db = Database.open("sqlite://:memory:").unwrap()
   defer db.close()
@@ -59,6 +67,18 @@ fn exercise_workflows() {
   assert(events.len() == 1 && events[0].id == "event-1")
   acknowledge_event(db, events[0].id).unwrap()
   assert(pending_events(db).unwrap().len() == 0)
+
+  // Text that is not JSON never reaches the outbox or the audit trail.
+  for text in ["not json", "", "[1, 2"] {
+    let event = refusal(transact(db, |tx| tx.emit(OutboxEvent.new("bad", "order.changed", "Order/1", text)), actor))
+    assert(event == "outbox payload must be valid JSON", "emit of `{text}`: {event}")
+    let entry = refusal(transact(db, |tx| tx.audit(AuditEntry.new("bad", "Order", "1", "update", text)), actor))
+    assert(entry == "audit changes must be valid JSON", "audit of `{text}`: {entry}")
+  }
+  assert(pending_events(db).unwrap().len() == 0)
+  // `null` is a document too.
+  assert(transact(db, |tx| tx.emit(OutboxEvent.new("event-null", "order.cleared", "Order/1", "null")), actor).unwrap() == 1)
+  acknowledge_event(db, "event-null").unwrap()
 
   assert(transact(db, |tx| -> Result<int, OrmError> {
     tx.emit(OutboxEvent::json("rolled-back", "order.changed", "Order/1", #{id: 1}))?

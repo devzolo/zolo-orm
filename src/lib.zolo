@@ -2915,8 +2915,7 @@ impl Transaction {
     if event.id == "" || event.topic == "" || event.aggregate == "" {
       return Result::Err(OrmError::UnsafeMutation("outbox id, topic and aggregate must not be empty"))
     }
-    let _, json_error = json.decode(event.payload)
-    if json_error != nil { return Result::Err(OrmError::UnsafeMutation("outbox payload must be valid JSON")) }
+    if json.decode(event.payload).is_err() { return Result::Err(OrmError::UnsafeMutation("outbox payload must be valid JSON")) }
     return Statement.new(
       "INSERT INTO \"zolo_outbox\" (\"id\", \"topic\", \"aggregate\", \"payload\") VALUES (?, ?, ?, ?)",
       [event.id, event.topic, event.aggregate, event.payload],
@@ -2930,8 +2929,7 @@ impl Transaction {
     if entry.id == "" || entry.model == "" || entry.key == "" {
       return Result::Err(OrmError::UnsafeMutation("audit id, model and key must not be empty"))
     }
-    let _, json_error = json.decode(entry.changes)
-    if json_error != nil { return Result::Err(OrmError::UnsafeMutation("audit changes must be valid JSON")) }
+    if json.decode(entry.changes).is_err() { return Result::Err(OrmError::UnsafeMutation("audit changes must be valid JSON")) }
     return Statement.new(
       "INSERT INTO \"zolo_audit\" (\"id\", \"model\", \"record_key\", \"operation\", \"actor\", \"request_id\", \"changes\") VALUES (?, ?, ?, ?, ?, ?, ?)",
       [entry.id, entry.model, entry.key, entry.operation, actor.id, actor.request_id, entry.changes],
